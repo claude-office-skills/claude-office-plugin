@@ -212,44 +212,87 @@ export interface SpreadsheetContext {
 /** @deprecated Use SpreadsheetContext instead */
 export type WpsContext = SpreadsheetContext;
 
+export type ModelProvider = "anthropic" | "google" | "openrouter";
+
 export interface ModelOption {
   id: string;
   label: string;
   description: string;
   cliModel: string;
-  tier: "lightweight" | "mainstay" | "reasoning";
+  provider: ModelProvider;
+  tier: "lightweight" | "mainstay" | "reasoning" | "flash" | "pro";
   costRatio: string;
+  creditRate: number;
 }
 
 export const MODEL_OPTIONS: ModelOption[] = [
+  // ── Anthropic ──
   {
-    id: "sonnet",
-    label: "Sonnet 4.6",
+    id: "anthropic/sonnet",
+    label: "Claude Sonnet 4.6",
     description: "最佳编程模型，速度与质量兼顾",
     cliModel: "sonnet",
+    provider: "anthropic",
     tier: "mainstay",
     costRatio: "1x",
+    creditRate: 10,
   },
   {
-    id: "opus",
-    label: "Opus 4.6",
+    id: "anthropic/opus",
+    label: "Claude Opus 4.6",
     description: "最强推理能力，适合复杂分析",
     cliModel: "opus",
+    provider: "anthropic",
     tier: "reasoning",
     costRatio: "5x",
+    creditRate: 50,
   },
   {
-    id: "haiku",
-    label: "Haiku 4.5",
+    id: "anthropic/haiku",
+    label: "Claude Haiku 4.5",
     description: "极速响应，轻量任务首选",
     cliModel: "haiku",
+    provider: "anthropic",
     tier: "lightweight",
+    costRatio: "0.1x",
+    creditRate: 1,
+  },
+  // ── Google Gemini ──
+  {
+    id: "google/gemini-flash",
+    label: "Gemini 2.5 Flash",
+    description: "极速 + 超低成本，简单问答首选",
+    cliModel: "gemini-flash",
+    provider: "google",
+    tier: "flash",
+    costRatio: "0.05x",
+    creditRate: 0.5,
+  },
+  {
+    id: "google/gemini-pro",
+    label: "Gemini 2.5 Pro",
+    description: "百万上下文 + Context Cache，长文档利器",
+    cliModel: "gemini-pro",
+    provider: "google",
+    tier: "pro",
     costRatio: "0.3x",
+    creditRate: 3,
+  },
+  {
+    id: "google/gemini-flash-lite",
+    label: "Gemini 2.0 Flash Lite",
+    description: "最低成本模型，适合批处理",
+    cliModel: "gemini-flash-lite",
+    provider: "google",
+    tier: "flash",
+    costRatio: "0.03x",
+    creditRate: 0.3,
   },
 ];
 
 export interface ModelRouteInfo {
   model: string;
+  provider: ModelProvider;
   reason: string;
   isAutoRouted: boolean;
 }

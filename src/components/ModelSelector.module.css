@@ -188,3 +188,20 @@
   padding: 1px 5px;
   border-radius: 3px;
 }
+
+.providerGroup {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 8px 12px 2px;
+  opacity: 0.6;
+}
+
+.providerGroup:not(:first-child) {
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}

@@ -36,9 +36,18 @@ const yaml = require("js-yaml");
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-// ── v3.2.0: Direct API client for light tier (bypass CLI cold start) ────
-import * as directApi from "./lib/direct-api-client.js";
+// ── v3.3.0: Multi-Provider Registry (replaces direct-api-client) ────
+import { registry as providerRegistry } from "./lib/providers/index.js";
 const USE_DIRECT_API = process.env.USE_DIRECT_API !== "false";
+
+// 向后兼容: directApi.* → providerRegistry.*
+const directApi = {
+  isReady: () => providerRegistry.isAnthropicReady(),
+  getError: () => providerRegistry.getAnthropicError(),
+  warmup: () => providerRegistry.warmupAll(),
+  streamChat: (opts) =>
+    providerRegistry.streamChat(opts.model || "anthropic/sonnet", opts),
+};
 
 // ── v2.2.0: Soul + Memory + Config ──────────────────────────
 import {
@@ -69,7 +78,29 @@ import {
   parseSkillResponse,
   validateSkillMeta,
 } from "./lib/skill-generator.js";
-import { selectModel } from "./lib/model-router.js";
+import {
+  selectModel,
+  resolveModelId,
+  estimateCost,
+} from "./lib/model-router.js";
+import {
+  preDeduct,
+  settle,
+  cancelReservation,
+  getBalance,
+  getAvailableCredits,
+  addCredits,
+  monthlyReset,
+  cleanupStaleReservations,
+  InsufficientCreditError,
+} from "./lib/credit-manager.js";
+import {
+  manageContext,
+  applySummary,
+  progressiveTrim,
+  degradeSystemPrompt,
+  getContextStats,
+} from "./lib/context-manager.js";
 import {
   loadAllAgents,
   getAgentByName,
@@ -82,7 +113,10 @@ import { dispatchAgent } from "./lib/agent-dispatcher.js";
 import { runHooks } from "./lib/hook-engine.js";
 import { startTeam, getTeamStatus } from "./lib/agent-team.js";
 import connectorRegistry from "./lib/connector-registry.js";
-import { importCredentials, importSingleFile } from "./lib/credential-importer.js";
+import {
+  importCredentials,
+  importSingleFile,
+} from "./lib/credential-importer.js";
 import { executePython, executeShell } from "./lib/sandbox-executor.js";
 
 // Initialize v2.2.0 subsystems on startup
@@ -176,7 +210,14 @@ function parseFrontmatter(raw) {
 const SKILL_MAX_LOAD = 4;
 const CONNECTOR_MAX_LOAD = 2;
 
-function matchSkills(allSkills, userMessage, wpsContext, mode, maxLoad, platform) {
+function matchSkills(
+  allSkills,
+  userMessage,
+  wpsContext,
+  mode,
+  maxLoad,
+  platform,
+) {
   const scored = [];
   const msg = (userMessage || "").toLowerCase();
   const limit = maxLoad || SKILL_MAX_LOAD;
@@ -188,7 +229,10 @@ function matchSkills(allSkills, userMessage, wpsContext, mode, maxLoad, platform
     }
 
     if (Array.isArray(skill.platforms) && skill.platforms.length > 0) {
-      if (!skill.platforms.includes(activePlatform) && !skill.platforms.includes("all")) {
+      if (
+        !skill.platforms.includes(activePlatform) &&
+        !skill.platforms.includes("all")
+      ) {
         continue;
       }
     }
@@ -883,13 +927,19 @@ const ALLOWED_ORIGINS = [
   "http://localhost:5173",
 ];
 
-app.use(function(req, res, next) {
-  var origin = req.headers.origin || '*';
-  res.setHeader('Access-Control-Allow-Origin', origin);
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key, anthropic-version');
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  if (req.method === 'OPTIONS') return res.sendStatus(204);
+app.use(function (req, res, next) {
+  var origin = req.headers.origin || "*";
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader(
+    "Access-Control-Allow-Methods",
+    "GET, POST, PUT, DELETE, OPTIONS",
+  );
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type, Authorization, x-api-key, anthropic-version",
+  );
+  res.setHeader("Access-Control-Allow-Credentials", "true");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
   next();
 });
 app.use(
@@ -1231,8 +1281,16 @@ app.post("/data-bridge/pull", async (req, res) => {
       code: "BAD_REQUEST",
     });
   }
-  const result = await connectorRegistry.pull(connectorId, action, params || {});
-  const status = result.ok ? 200 : (result.code === "CONNECTOR_NOT_FOUND" ? 404 : 400);
+  const result = await connectorRegistry.pull(
+    connectorId,
+    action,
+    params || {},
+  );
+  const status = result.ok
+    ? 200
+    : result.code === "CONNECTOR_NOT_FOUND"
+      ? 404
+      : 400;
   res.status(status).json(result);
 });
 
@@ -1251,7 +1309,11 @@ app.post("/data-bridge/connectors/:id/credentials", (req, res) => {
   }
   connectorRegistry.setCredentials(id, creds);
   const status = connectorRegistry.getCredentialStatus(id);
-  res.json({ ok: true, message: `连接器 "${id}" 凭证已更新（加密存储）`, status });
+  res.json({
+    ok: true,
+    message: `连接器 "${id}" 凭证已更新（加密存储）`,
+    status,
+  });
 });
 
 app.delete("/data-bridge/connectors/:id/credentials", (req, res) => {
@@ -1287,7 +1349,11 @@ app.post("/data-bridge/connectors/:id/toggle", (req, res) => {
 
 app.post("/data-bridge/reload", async (_req, res) => {
   await connectorRegistry.reload();
-  res.json({ ok: true, count: connectorRegistry.size, connectors: connectorRegistry.list() });
+  res.json({
+    ok: true,
+    count: connectorRegistry.size,
+    connectors: connectorRegistry.list(),
+  });
 });
 
 app.post("/data-bridge/import-credentials", (req, res) => {
@@ -1297,7 +1363,8 @@ app.post("/data-bridge/import-credentials", (req, res) => {
 
 app.post("/data-bridge/import-file", (req, res) => {
   const { filePath, connectorId } = req.body || {};
-  if (!filePath) return res.status(400).json({ ok: false, error: "缺少 filePath" });
+  if (!filePath)
+    return res.status(400).json({ ok: false, error: "缺少 filePath" });
   const result = importSingleFile(filePath, connectorId, connectorRegistry);
   res.json(result);
 });
@@ -1324,11 +1391,16 @@ app.post("/sandbox/execute", async (req, res) => {
   try {
     let result;
     if (language === "python") {
-      result = await executePython(code, { pip: pip || [], timeout: timeoutMs });
+      result = await executePython(code, {
+        pip: pip || [],
+        timeout: timeoutMs,
+      });
     } else if (language === "shell" || language === "bash") {
       result = await executeShell(code, { timeout: timeoutMs });
     } else {
-      return res.status(400).json({ ok: false, error: `不支持的语言: ${language}` });
+      return res
+        .status(400)
+        .json({ ok: false, error: `不支持的语言: ${language}` });
     }
     res.json(result);
   } catch (err) {
@@ -1627,11 +1699,36 @@ app.post("/v2/user-skills/from-ai-response", (req, res) => {
   }
 });
 
+// ── v3.1: Credit 管理 API ──────────────────────────────────────
+
+app.get("/credits", (_req, res) => {
+  res.json(getBalance());
+});
+
+app.post("/credits/add", (req, res) => {
+  const { amount, reason } = req.body;
+  if (!amount || typeof amount !== "number" || amount <= 0) {
+    return res.status(400).json({ error: "amount must be a positive number" });
+  }
+  const newBalance = addCredits(amount, reason || "manual_topup");
+  res.json({ balance: newBalance });
+});
+
+app.post("/credits/reset", (_req, res) => {
+  const newBalance = monthlyReset();
+  res.json({ balance: newBalance });
+});
+
+// v3.3: Provider 状态查询
+app.get("/providers", (_req, res) => {
+  res.json({ providers: providerRegistry.list() });
+});
+
 // 健康检查
 app.get("/health", (req, res) => {
   res.json({
     status: "ok",
-    version: "3.0.0",
+    version: "3.3.0",
     skills: ALL_SKILLS.size,
     modes: ALL_MODES.size,
     connectors: ALL_CONNECTORS.size,
@@ -1640,6 +1737,8 @@ app.get("/health", (req, res) => {
     skillNames: [...ALL_SKILLS.keys()],
     modeNames: [...ALL_MODES.keys()],
     financeCache: _financeCache.size,
+    credit: getBalance(),
+    providers: providerRegistry.list(),
     features: [
       "finance-cache-1h",
       "skill-weight-scoring",
@@ -1648,6 +1747,10 @@ app.get("/health", (req, res) => {
       "reasoning-responding-split",
       "provenance-tracking",
       "plan-editable",
+      "smart-model-routing",
+      "credit-system",
+      "context-management",
+      "multi-provider",
     ],
   });
 });
@@ -2598,7 +2701,9 @@ const _RAW_TOKEN_RE =
 function _maskCredentials(text) {
   if (!text) return text;
   return text
-    .replace(_CREDENTIAL_RE, (m, val) => m.replace(val, val.substring(0, 3) + "***"))
+    .replace(_CREDENTIAL_RE, (m, val) =>
+      m.replace(val, val.substring(0, 3) + "***"),
+    )
     .replace(_RAW_TOKEN_RE, (m) => m.substring(0, 6) + "***");
 }
 
@@ -2677,11 +2782,19 @@ app.post("/chat", async (req, res) => {
   const currentMode = mode || "agent";
   const modeSkill = ALL_MODES.get(currentMode) || ALL_MODES.get("agent");
 
-  // ── v2.4: 动态模型路由（v3.1: Agent 可覆盖模型选择）─────────
+  // ── v3.1: 智能模型路由 — 复杂度评分 + Credit 感知 ─────────────
   const agentModelHint =
     resolvedAgent && resolvedAgent.model !== "inherit"
       ? resolvedAgent.model
       : undefined;
+  // v3.3: 获取当前可用 Provider 集合
+  const activeProviders = new Set(
+    providerRegistry
+      .list()
+      .filter((p) => p.ready)
+      .map((p) => p.name),
+  );
+
   const routeResult = selectModel({
     mode: currentMode,
     modelHint:
@@ -2689,11 +2802,48 @@ app.post("/chat", async (req, res) => {
     messages,
     hasCode: /```|<code|function |def |class /.test(lastUserContent),
     defaultModel: APP_CONFIG.agent?.model?.split("-")[1] || "sonnet",
+    toolCallCount: messages.filter((m) => m.role === "tool").length,
+    attachmentCount: Array.isArray(attachments) ? attachments.length : 0,
+    availableCredits: getAvailableCredits(),
+    availableProviders: activeProviders,
   });
-  const selectedModel = routeResult.model;
+  let selectedModel = routeResult.model;
   console.log(
-    `[model-router] mode=${currentMode} → ${selectedModel} (${routeResult.reason})`,
+    `[model-router] mode=${currentMode} → ${selectedModel} (provider=${routeResult.provider}) (${routeResult.reason}) complexity=${routeResult.complexity?.toFixed(2) ?? "N/A"}${routeResult.downgraded ? " [DOWNGRADED]" : ""}`,
   );
+
+  // ── v3.1: Credit 预扣 ────────────────────────────────────────
+  let creditReservation = null;
+  try {
+    const estimatedTokens =
+      messages.reduce((s, m) => s + (m.content?.length || 0) / 4, 0) + 1500;
+    creditReservation = preDeduct(selectedModel, Math.ceil(estimatedTokens));
+    if (creditReservation.downgraded) {
+      console.log(
+        `[credit] ⚠️ Downgraded from ${selectedModel} to ${creditReservation.model} (insufficient credits)`,
+      );
+    }
+  } catch (creditErr) {
+    if (creditErr instanceof InsufficientCreditError) {
+      console.warn(
+        `[credit] ❌ Insufficient credits: balance=${creditErr.balance}, required=${creditErr.required}`,
+      );
+      _activeChats--;
+      return res.status(402).json({
+        error: "Credit 余额不足",
+        balance: creditErr.balance,
+        required: creditErr.required,
+        suggestion: "请升级套餐或等待月度重置",
+      });
+    }
+    console.warn(
+      `[credit] Pre-deduct error (non-blocking):`,
+      creditErr.message,
+    );
+  }
+  const routedModel = selectedModel; // 原始路由结果（审计用）
+  selectedModel = creditReservation?.model || selectedModel; // Credit 降级后的实际模型
+
   const enforcement = modeSkill?.enforcement || {};
   const skipCodeBridge =
     enforcement.codeBridge === false || enforcement.codeBridge === "false";
@@ -2796,7 +2946,8 @@ app.post("/chat", async (req, res) => {
   }
 
   if (context) {
-    const ctxStr = typeof context === 'string' ? context : JSON.stringify(context, null, 2);
+    const ctxStr =
+      typeof context === "string" ? context : JSON.stringify(context, null, 2);
     fullPrompt += `[当前 Excel 上下文]\n${smartSampleContext(ctxStr)}\n\n`;
   }
 
@@ -2844,17 +2995,63 @@ app.post("/chat", async (req, res) => {
     }
   }
 
-  const systemOnlyPrompt = fullPrompt;
+  // ── v3.1: Context 窗口管理 ──────────────────────────────────
+  const systemPromptTokens = Math.ceil(fullPrompt.length / 4);
+  const ctxResult = manageContext(messages, systemPromptTokens);
+  let managedMessages = ctxResult.messages;
 
-  if (messages.length > 1) {
+  if (ctxResult.action === "trimmed") {
+    console.log(
+      `[context] Zone=${ctxResult.zone} → trimmed (${ctxResult.stats.ratio * 100}% used, ${ctxResult.stats.remaining} remaining)`,
+    );
+  } else if (ctxResult.action === "needs_summary") {
+    // Danger Zone: 需要摘要压缩，异步用 Haiku 处理
+    if (USE_DIRECT_API && directApi.isReady()) {
+      try {
+        let summaryText = "";
+        await directApi.streamChat({
+          systemPrompt:
+            "你是一个对话摘要助手。请将对话历史浓缩为 3-5 句话，保留关键决策、数据和结论。",
+          messages: [{ role: "user", content: ctxResult.summaryPrompt }],
+          model: "haiku",
+          maxTokens: APP_CONFIG.context.summaryMaxTokens,
+          onEvent: (evt) => {
+            if (evt.type === "token") summaryText += evt.text;
+          },
+        });
+        managedMessages = applySummary(summaryText, ctxResult.preserved);
+        console.log(
+          `[context] Zone=danger → summarized (${ctxResult.stats.ratio * 100}% → compressed, summary=${summaryText.length} chars)`,
+        );
+      } catch (sumErr) {
+        console.warn(
+          `[context] Summary failed, falling back to trim:`,
+          sumErr.message,
+        );
+        managedMessages = progressiveTrim(messages);
+      }
+    } else {
+      managedMessages = progressiveTrim(messages);
+    }
+  }
+
+  // Warning+ Zone: 降级 System Prompt（去除示例块减少 token）
+  let systemOnlyPrompt = fullPrompt;
+  if (ctxResult.zone === "warning") {
+    systemOnlyPrompt = degradeSystemPrompt(fullPrompt, 1);
+  } else if (ctxResult.zone === "danger" || ctxResult.zone === "overflow") {
+    systemOnlyPrompt = degradeSystemPrompt(fullPrompt, 2);
+  }
+
+  if (managedMessages.length > 1) {
     fullPrompt += "[对话历史]\n";
-    messages.slice(0, -1).forEach((m) => {
+    managedMessages.slice(0, -1).forEach((m) => {
       const role = m.role === "user" ? "用户" : "助手";
       fullPrompt += `${role}: ${m.content}\n\n`;
     });
   }
 
-  const lastMsg = messages[messages.length - 1];
+  const lastMsg = managedMessages[managedMessages.length - 1];
   fullPrompt += `用户: ${lastMsg.content}`;
 
   // ── Non-streaming mode (for Google Sheets / Apps Script) ──
@@ -2862,7 +3059,8 @@ app.post("/chat", async (req, res) => {
     const isAsync = req.body.async === true;
 
     if (isAsync) {
-      const asyncId = "async_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+      const asyncId =
+        "async_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
       _asyncChatResults.set(asyncId, { done: false, startedAt: Date.now() });
       _activeChats--;
       res.json({ requestId: asyncId });
@@ -2880,13 +3078,32 @@ app.post("/chat", async (req, res) => {
               content: m.content,
             })),
             model: selectedModel,
-            onText: (t) => { fullText += t; },
+            onText: (t) => {
+              fullText += t;
+            },
           });
 
           const codeBlocks = [];
           let match;
           while ((match = codeBlockRe.exec(fullText)) !== null) {
-            codeBlocks.push({ language: match[1] || "javascript", code: match[2].trim() });
+            codeBlocks.push({
+              language: match[1] || "javascript",
+              code: match[2].trim(),
+            });
+          }
+
+          // v3.1: Credit 结算
+          if (creditReservation) {
+            const outputTokens = Math.ceil(fullText.length / 4);
+            const inputTokens = Math.ceil(
+              messages.reduce((s, m) => s + (m.content?.length || 0), 0) / 4,
+            );
+            settle(
+              creditReservation.reservationId,
+              selectedModel,
+              inputTokens,
+              outputTokens,
+            );
           }
 
           _asyncChatResults.set(asyncId, {
@@ -2897,6 +3114,8 @@ app.post("/chat", async (req, res) => {
             agent: resolvedAgent ? resolvedAgent.name : null,
           });
         } catch (apiErr) {
+          if (creditReservation)
+            cancelReservation(creditReservation.reservationId);
           _asyncChatResults.set(asyncId, {
             done: true,
             error: "AI 调用失败: " + (apiErr.message || String(apiErr)),
@@ -2922,7 +3141,9 @@ app.post("/chat", async (req, res) => {
           content: m.content,
         })),
         model: selectedModel,
-        onText: (t) => { fullText += t; },
+        onText: (t) => {
+          fullText += t;
+        },
       });
 
       let match;
@@ -2933,6 +3154,20 @@ app.post("/chat", async (req, res) => {
         });
       }
 
+      // v3.1: Credit 结算
+      if (creditReservation) {
+        const outputTokens = Math.ceil(fullText.length / 4);
+        const inputTokens = Math.ceil(
+          messages.reduce((s, m) => s + (m.content?.length || 0), 0) / 4,
+        );
+        settle(
+          creditReservation.reservationId,
+          selectedModel,
+          inputTokens,
+          outputTokens,
+        );
+      }
+
       _activeChats--;
       return res.json({
         content: fullText,
@@ -2941,6 +3176,7 @@ app.post("/chat", async (req, res) => {
         agent: resolvedAgent ? resolvedAgent.name : null,
       });
     } catch (apiErr) {
+      if (creditReservation) cancelReservation(creditReservation.reservationId);
       _activeChats--;
       return res.status(500).json({
         error: "AI 调用失败: " + (apiErr.message || String(apiErr)),
@@ -3085,17 +3321,40 @@ app.post("/chat", async (req, res) => {
         `[direct-api] ✅ ${selectedModel} totalMs=${result.totalMs} ttFirst=${result.ttFirstToken} chars=${result.resultText.length} thinkingChars=${result.thinkingText?.length ?? 0}`,
       );
 
+      // v3.1: Credit 结算（Direct API fast path）
+      if (creditReservation) {
+        const outputTokens = Math.ceil(result.resultText.length / 4);
+        const inputTokens = Math.ceil(
+          apiMessages.reduce(
+            (s, m) =>
+              s + (typeof m.content === "string" ? m.content.length : 200),
+            0,
+          ) / 4,
+        );
+        settle(
+          creditReservation.reservationId,
+          selectedModel,
+          inputTokens,
+          outputTokens,
+        );
+      }
+
       if (!res.writableEnded) {
+        const creditInfo = creditReservation ? getBalance() : null;
         const doneEvt = {
           type: "done",
           fullText: result.resultText,
           provenance: {
             mode: currentMode,
             model: selectedModel,
+            routedModel,
             skillsLoaded: allMatched.map((s) => s.name),
             promptSummary: lastUserMsg?.substring(0, 50),
             timestamp: Date.now(),
           },
+          credit: creditInfo
+            ? { balance: creditInfo.balance, available: creditInfo.available }
+            : undefined,
         };
         res.write(`data: ${JSON.stringify(doneEvt)}\n\n`);
         res.end();
@@ -3104,6 +3363,7 @@ app.post("/chat", async (req, res) => {
       return;
     } catch (apiErr) {
       clearTimeout(apiTimeout);
+      if (creditReservation) cancelReservation(creditReservation.reservationId);
       const fallbackMs = Date.now() - apiStartTime;
       console.warn(
         `[direct-api] ⚠️ Falling back to CLI: ${apiErr.message} (${fallbackMs}ms)`,
@@ -3366,6 +3626,12 @@ app.post("/chat", async (req, res) => {
   const maxTurns = String(
     enforcement.maxTurns || (currentMode === "ask" ? 1 : 5),
   );
+  // v3.3: CLI 只接受短名 (haiku/sonnet/opus) 或完整模型 ID
+  // 将 'provider/model' 格式转为 CLI 可识别的短名
+  const cliModelName = selectedModel.includes("/")
+    ? selectedModel.split("/").pop() // 'anthropic/haiku' → 'haiku', 'google/gemini-pro' → 'gemini-pro'
+    : selectedModel;
+
   const cliArgs = [
     "-p",
     "--verbose",
@@ -3374,7 +3640,7 @@ app.post("/chat", async (req, res) => {
     "--max-turns",
     promptTier === "light" ? "1" : maxTurns,
     "--model",
-    selectedModel,
+    cliModelName,
   ];
 
   // ── Light Tier 快速路径：
@@ -3473,6 +3739,7 @@ app.post("/chat", async (req, res) => {
         `[chat] CLI timeout after ${CLI_TIMEOUT_MS}ms, killing process`,
       );
       child.kill("SIGTERM");
+      if (creditReservation) cancelReservation(creditReservation.reservationId);
       if (!res.writableEnded) {
         res.write(
           `data: ${JSON.stringify({ type: "result", subtype: "text", text: "\n\n⚠️ 响应超时，请重试或换用更快的模型。" })}\n\n`,
@@ -3754,10 +4021,34 @@ app.post("/chat", async (req, res) => {
           setTimeout(_finalize, 50);
           return;
         }
-        if (!res.writableEnded) {
-          res.write(
-            `data: ${JSON.stringify({ type: "done", fullText: resultText.trim(), provenance })}\n\n`,
+
+        // v3.1: Credit 结算（CLI 主流程）
+        if (creditReservation) {
+          const outputTokens = Math.ceil(resultText.length / 4);
+          const inputTokens = Math.ceil(
+            messages.reduce((s, m) => s + (m.content?.length || 0), 0) / 4,
           );
+          settle(
+            creditReservation.reservationId,
+            selectedModel,
+            inputTokens,
+            outputTokens,
+          );
+        }
+
+        if (!res.writableEnded) {
+          const creditInfo = creditReservation ? getBalance() : null;
+          const donePayload = {
+            type: "done",
+            fullText: resultText.trim(),
+            provenance,
+          };
+          if (creditInfo)
+            donePayload.credit = {
+              balance: creditInfo.balance,
+              available: creditInfo.available,
+            };
+          res.write(`data: ${JSON.stringify(donePayload)}\n\n`);
         }
         clearInterval(keepalive);
         responseDone = true;
@@ -4403,18 +4694,30 @@ if (existsSync(distPath)) {
   });
 }
 
-connectorRegistry.load().then(() => {
-  console.log(`[connector-registry] Ready (${connectorRegistry.size} connectors)`);
-  const importResult = importCredentials(connectorRegistry);
-  if (importResult.imported.length > 0) {
-    console.log(`[credential-importer] Auto-imported ${importResult.imported.length} credentials on startup`);
-  }
-}).catch((err) => {
-  console.error("[connector-registry] Init failed:", err.message);
-});
+connectorRegistry
+  .load()
+  .then(() => {
+    console.log(
+      `[connector-registry] Ready (${connectorRegistry.size} connectors)`,
+    );
+    const importResult = importCredentials(connectorRegistry);
+    if (importResult.imported.length > 0) {
+      console.log(
+        `[credential-importer] Auto-imported ${importResult.imported.length} credentials on startup`,
+      );
+    }
+  })
+  .catch((err) => {
+    console.error("[connector-registry] Init failed:", err.message);
+  });
 
 app.listen(PORT, "127.0.0.1", () => {
-  console.log(`\n✅ WPS Claude 代理服务器 v2.6.0 已启动`);
+  console.log(`\n✅ WPS Claude 代理服务器 v3.1.0 已启动`);
+
+  // v3.1: 定期清理过期的 Credit 预扣（每 5 分钟）
+  setInterval(() => cleanupStaleReservations(), 5 * 60 * 1000);
+  const creditInfo = getBalance();
+  console.log(`   Credit: ${creditInfo.balance} (plan=${creditInfo.plan})`);
   console.log(`   地址: http://127.0.0.1:${PORT}`);
   console.log(`   健康检查: http://127.0.0.1:${PORT}/health`);
   if (existsSync(distPath)) {
